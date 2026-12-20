@@ -1,0 +1,16 @@
+{
+  "name": "snake-world-arena-server",
+  "version": "1.0.0",
+  "description": "Authoritative WebSocket game server for Snake World: Arena Multiplayer",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "jsonwebtoken": "^9.0.2",
+    "ws": "^8.18.0"
+  }
+}
