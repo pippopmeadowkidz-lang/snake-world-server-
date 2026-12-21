@@ -1,12 +1,15 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
 const { URL } = require('url');
 const jwt = require('jsonwebtoken');
 const { WebSocketServer } = require('ws');
 
 const PORT = Number(process.env.PORT || 8080);
 const SUPABASE_JWT_SECRET = process.env.SUPABASE_JWT_SECRET || '';
+const SUPABASE_URL = process.env.SUPABASE_URL || 'https://focbhrqsibkjxbkbyzif.supabase.co';
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'sb_publishable_n0pdv5d4MDIrh0VFPlRheQ_nrVo0J4P';
 
 // Authoritative gameplay constants matching snake_world_arena.html
 const TICK_HZ = 20;
@@ -53,15 +56,50 @@ function sanitizeUsername(name) {
   return clean.length >= 2 ? clean : 'Player';
 }
 
-function verifySupabaseToken(token) {
-  if (!SUPABASE_JWT_SECRET) {
-    throw new Error('Server missing SUPABASE_JWT_SECRET env variable');
+function verifyViaSupabaseApi(token) {
+  return new Promise((resolve, reject) => {
+    const target = new URL('/auth/v1/user', SUPABASE_URL);
+    const req = https.request(target, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: SUPABASE_ANON_KEY,
+        Accept: 'application/json'
+      },
+      timeout: 8000
+    }, res => {
+      let body = '';
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          return reject(new Error(`Supabase auth rejected (${res.statusCode})`));
+        }
+        try {
+          const data = JSON.parse(body);
+          if (!data || !data.id) return reject(new Error('Missing user id'));
+          resolve({ userId: String(data.id) });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Supabase auth timeout')));
+    req.end();
+  });
+}
+
+async function verifySupabaseToken(token) {
+  if (!token) throw new Error('Missing access token');
+  if (SUPABASE_JWT_SECRET) {
+    try {
+      const payload = jwt.verify(token, SUPABASE_JWT_SECRET);
+      if (payload && payload.sub) return { userId: String(payload.sub) };
+    } catch (_) {
+      // Fall back to Supabase /auth/v1/user for asymmetric ES256/RS256 JWTs
+    }
   }
-  const payload = jwt.verify(token, SUPABASE_JWT_SECRET);
-  if (!payload || !payload.sub) {
-    throw new Error('Invalid token subject');
-  }
-  return { userId: String(payload.sub) };
+  return await verifyViaSupabaseApi(token);
 }
 
 function createRoom(code, mode) {
@@ -519,6 +557,43 @@ const server = http.createServer((req, res) => {
 <script>
   const sb = window.supabase.createClient('https://focbhrqsibkjxbkbyzif.supabase.co', 'sb_publishable_n0pdv5d4MDIrh0VFPlRheQ_nrVo0J4P');
   const msg = document.getElementById('msg');
+  let sessionReady = false;
+
+  async function initRecoverySession() {
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const queryParams = new URLSearchParams(window.location.search);
+    const errDesc = hashParams.get('error_description') || queryParams.get('error_description');
+    if (errDesc) {
+      msg.style.color = '#fda4af';
+      msg.textContent = errDesc.replace(/\+/g, ' ') + ' — Request a new Forgot Password link in the game.';
+      return;
+    }
+    const accessToken = hashParams.get('access_token');
+    const refreshToken = hashParams.get('refresh_token');
+    const code = queryParams.get('code');
+    const tokenHash = queryParams.get('token_hash');
+    try {
+      if (accessToken && refreshToken) {
+        const { error } = await sb.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
+        if (!error) sessionReady = true;
+      } else if (code) {
+        const { error } = await sb.auth.exchangeCodeForSession(code);
+        if (!error) sessionReady = true;
+      } else if (tokenHash) {
+        const { error } = await sb.auth.verifyOtp({ token_hash: tokenHash, type: 'recovery' });
+        if (!error) sessionReady = true;
+      } else {
+        const { data } = await sb.auth.getSession();
+        if (data && data.session) sessionReady = true;
+      }
+    } catch (_) {}
+    if (!sessionReady) {
+      msg.style.color = '#fbbf24';
+      msg.textContent = 'Open this page from the latest Reset Password email link (each link works once).';
+    }
+  }
+  initRecoverySession();
+
   document.getElementById('btn').addEventListener('click', async () => {
     const pw = document.getElementById('pw').value;
     if (pw.length < 6) { msg.style.color = '#fda4af'; msg.textContent = 'Password must be at least 6 characters.'; return; }
@@ -542,7 +617,7 @@ const server = http.createServer((req, res) => {
     for (const r of rooms.values()) {
       for (const s of r.snakes.values()) if (!s.isBot && s.alive) humans++;
     }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
     res.end(JSON.stringify({ ok: true, rooms: rooms.size, onlinePlayers: humans }));
     return;
   }
@@ -553,31 +628,13 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server });
 
 wss.on('connection', (ws, req) => {
-  let auth;
-  try {
-    const u = new URL(req.url, `http://${req.headers.host}`);
-    const token = u.searchParams.get('token') || '';
-    auth = verifySupabaseToken(token);
-  } catch (err) {
-    ws.close(4001, 'Unauthorized: valid Supabase JWT required');
-    return;
-  }
-
-  const { userId } = auth;
-
-  // Enforce single active session per authenticated account
-  const existing = activeSessions.get(userId);
-  if (existing && existing.readyState === 1) {
-    existing.close(4009, 'Signed in from another tab or device');
-  }
-  activeSessions.set(userId, ws);
-
+  const queuedMessages = [];
+  let authReady = false;
+  let userId = null;
   let currentRoom = null;
   let playerSnake = null;
 
-  ws.send(JSON.stringify({ type: 'connected', userId }));
-
-  ws.on('message', raw => {
+  function handleClientMessage(raw) {
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -616,16 +673,52 @@ wss.on('connection', (ws, req) => {
       if (Number.isFinite(ang)) playerSnake.targetAngle = ang;
       playerSnake.wantBoost = !!msg.boost;
     }
+  }
+
+  ws.on('message', raw => {
+    if (!authReady) {
+      if (queuedMessages.length < 10) queuedMessages.push(raw);
+      return;
+    }
+    handleClientMessage(raw);
   });
 
   ws.on('close', () => {
-    if (activeSessions.get(userId) === ws) {
+    if (userId && activeSessions.get(userId) === ws) {
       activeSessions.delete(userId);
     }
     if (currentRoom && playerSnake) {
       currentRoom.snakes.delete(playerSnake.id);
     }
   });
+
+  (async () => {
+    try {
+      const u = new URL(req.url, `http://${req.headers.host}`);
+      const token = u.searchParams.get('token') || '';
+      const auth = await verifySupabaseToken(token);
+      if (ws.readyState !== 1) return;
+      userId = auth.userId;
+      authReady = true;
+
+      // Enforce single active session per authenticated account
+      const existing = activeSessions.get(userId);
+      if (existing && existing !== ws && existing.readyState === 1) {
+        existing.close(4009, 'Signed in from another tab or device');
+      }
+      activeSessions.set(userId, ws);
+
+      ws.send(JSON.stringify({ type: 'connected', userId }));
+      while (queuedMessages.length) {
+        handleClientMessage(queuedMessages.shift());
+      }
+    } catch (err) {
+      console.warn('[WS Auth Failed]', err && err.message ? err.message : err);
+      setTimeout(() => {
+        if (ws.readyState === 1) ws.close(4001, 'Unauthorized: valid Supabase session required');
+      }, 50);
+    }
+  })();
 });
 
 server.listen(PORT, () => {
