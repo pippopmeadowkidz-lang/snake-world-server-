@@ -23,6 +23,14 @@ const TURN_RATE = 6.2;
 const SEGMENT_SPACING = 8.5;
 const MAX_LIVE_PLAYERS = Number(process.env.MAX_LIVE_PLAYERS || 24);
 const FOOD_VIEW_RADIUS = 1150;
+const SNAKE_VIEW_RADIUS = 1500;
+const BOT_TIERS = [
+  { name: 'Bronze', color: '#cd7f32' },
+  { name: 'Silver', color: '#cbd5e1' },
+  { name: 'Gold', color: '#fbbf24' },
+  { name: 'Platinum', color: '#38bdf8' },
+  { name: 'Diamond', color: '#a78bfa' }
+];
 
 const BOT_NAMES = [
   '[BOT] Nova', '[BOT] Vex', '[BOT] Kairo', '[BOT] Lyra', '[BOT] Orion',
@@ -107,7 +115,7 @@ async function verifySupabaseToken(token) {
 
 function createRoom(code, mode) {
   const isFriends = mode === 'friends';
-  const arenaRadius = isFriends ? 1550 : 2600;
+  const arenaRadius = isFriends ? 1550 : 3200;
   const room = {
     code,
     mode: isFriends ? 'friends' : 'public',
@@ -273,6 +281,9 @@ function createSnakeEntity(room, opts) {
     ws: opts.ws || null,
     name: opts.name,
     isBot: !!opts.isBot,
+    level: Math.max(1, Math.min(99, Number(opts.level) || 1)),
+    tier: String(opts.tier || 'Bronze').replace(/[<>]/g, '').slice(0, 18),
+    tierColor: /^#[0-9a-fA-F]{3,6}$/.test(opts.tierColor || '') ? opts.tierColor : '#cd7f32',
     colors: Array.isArray(opts.colors) && opts.colors.length ? opts.colors.slice(0, 4) : ['#00f5d4', '#0ea5e9'],
     x: pt.x,
     y: pt.y,
@@ -295,10 +306,14 @@ function spawnBot(room, idx) {
   const id = 'bot_' + Math.random().toString(36).slice(2, 8);
   const name = BOT_NAMES[(idx + Math.floor(Math.random() * BOT_NAMES.length)) % BOT_NAMES.length];
   const palette = BOT_PALETTES[Math.floor(Math.random() * BOT_PALETTES.length)];
+  const bTier = BOT_TIERS[Math.floor(Math.random() * BOT_TIERS.length)];
   const bot = createSnakeEntity(room, {
     id,
     name,
     isBot: true,
+    level: 2 + Math.floor(Math.random() * 18),
+    tier: bTier.name,
+    tierColor: bTier.color,
     colors: palette,
     startMass: 16 + Math.floor(Math.random() * 20)
   });
@@ -333,8 +348,16 @@ function eliminateSnake(room, snake, killer, reason) {
       total: ranked.length
     }));
   }
-  if (!snake.isBot && room.code === 'PUBLIC-1') {
-    setTimeout(() => promoteNextQueuedPlayer(room), 150);
+  if (!snake.isBot) {
+    const purgePkt = JSON.stringify({ type: 'chat_purge', userId: snake.id });
+    for (const other of room.snakes.values()) {
+      if (!other.isBot && other.id !== snake.id && other.ws && other.ws.readyState === 1) {
+        other.ws.send(purgePkt);
+      }
+    }
+    if (room.code === 'PUBLIC-1') {
+      setTimeout(() => promoteNextQueuedPlayer(room), 150);
+    }
   }
 }
 
@@ -563,17 +586,18 @@ function tickRoom(room) {
 
   room.tickCount = (room.tickCount || 0) + 1;
   const includeFoods = (room.tickCount % 4 === 1);
-  const basePayload = {
-    type: 'state',
-    roomCode: room.code,
-    mode: room.mode,
-    arenaRadius: room.arenaRadius,
-    humanCount,
-    maxPlayers: room.code === 'PUBLIC-1' ? MAX_LIVE_PLAYERS : 24,
-    snakes: Array.from(room.snakes.values()).map(s => ({
+  const allSnakes = Array.from(room.snakes.values());
+  const fullById = new Map();
+  const liteById = new Map();
+  for (let i = 0; i < allSnakes.length; i++) {
+    const s = allSnakes[i];
+    const base = {
       id: s.id,
       name: s.name,
       isBot: s.isBot,
+      lvl: s.level,
+      tier: s.tier,
+      tCol: s.tierColor,
       colors: s.colors,
       x: Math.round(s.x),
       y: Math.round(s.y),
@@ -582,25 +606,41 @@ function tickRoom(room) {
       score: Math.floor(s.score),
       kills: s.kills,
       boosting: s.boosting,
-      spawnShield: Number(s.spawnShield.toFixed(1)),
+      spawnShield: Number(s.spawnShield.toFixed(1))
+    };
+    liteById.set(s.id, { ...base, far: true, segments: [] });
+    fullById.set(s.id, {
+      ...base,
       segments: s.segments.filter((_, idx) => idx % 3 === 0 || idx === s.segments.length - 1).map(p => [Math.round(p.x), Math.round(p.y)])
-    }))
-  };
+    });
+  }
 
-  if (!includeFoods) {
-    const snapshot = JSON.stringify(basePayload);
-    for (const s of room.snakes.values()) {
-      if (!s.isBot && s.ws && s.ws.readyState === 1) s.ws.send(snapshot);
-    }
-  } else {
-    for (const s of room.snakes.values()) {
-      if (!s.isBot && s.ws && s.ws.readyState === 1) {
-        s.ws.send(JSON.stringify({
-          ...basePayload,
-          foods: getNearbyFoods(room, s.x, s.y)
-        }));
+  const viewR2 = SNAKE_VIEW_RADIUS * SNAKE_VIEW_RADIUS;
+  for (let i = 0; i < allSnakes.length; i++) {
+    const viewer = allSnakes[i];
+    if (viewer.isBot || !viewer.ws || viewer.ws.readyState !== 1) continue;
+    const visSnakes = [];
+    for (let j = 0; j < allSnakes.length; j++) {
+      const other = allSnakes[j];
+      if (other === viewer) {
+        visSnakes.push(fullById.get(other.id));
+      } else {
+        const dx = other.x - viewer.x;
+        const dy = other.y - viewer.y;
+        visSnakes.push((dx * dx + dy * dy <= viewR2) ? fullById.get(other.id) : liteById.get(other.id));
       }
     }
+    const pkt = {
+      type: 'state',
+      roomCode: room.code,
+      mode: room.mode,
+      arenaRadius: room.arenaRadius,
+      humanCount,
+      maxPlayers: room.code === 'PUBLIC-1' ? MAX_LIVE_PLAYERS : 24,
+      snakes: visSnakes
+    };
+    if (includeFoods) pkt.foods = getNearbyFoods(room, viewer.x, viewer.y);
+    viewer.ws.send(JSON.stringify(pkt));
   }
 }
 
@@ -727,15 +767,18 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    function spawnIntoRoom(room, username, colors) {
+    function spawnIntoRoom(room, joinMsg) {
       currentRoom = room;
       playerSnake = createSnakeEntity(currentRoom, {
         id: userId,
         userId,
         ws,
-        name: sanitizeUsername(username),
+        name: sanitizeUsername(joinMsg.username),
         isBot: false,
-        colors
+        level: joinMsg.level,
+        tier: joinMsg.tier,
+        tierColor: joinMsg.tierColor,
+        colors: joinMsg.colors
       });
       currentRoom.snakes.set(userId, playerSnake);
       ws.send(JSON.stringify({
@@ -766,13 +809,13 @@ wss.on('connection', (ws, req) => {
           userId,
           username: msg.username,
           colors: msg.colors,
-          spawnNow: room => spawnIntoRoom(room, msg.username, msg.colors)
+          spawnNow: room => spawnIntoRoom(room, msg)
         });
         broadcastQueuePositions(targetRoom);
         return;
       }
 
-      spawnIntoRoom(targetRoom, msg.username, msg.colors);
+      spawnIntoRoom(targetRoom, msg);
       return;
     }
 
@@ -820,7 +863,12 @@ wss.on('connection', (ws, req) => {
     }
     if (currentRoom && playerSnake) {
       const leftRoom = currentRoom;
-      leftRoom.snakes.delete(playerSnake.id);
+      const leftId = playerSnake.id;
+      leftRoom.snakes.delete(leftId);
+      const purgePkt = JSON.stringify({ type: 'chat_purge', userId: leftId });
+      for (const other of leftRoom.snakes.values()) {
+        if (!other.isBot && other.ws && other.ws.readyState === 1) other.ws.send(purgePkt);
+      }
       if (leftRoom.code === 'PUBLIC-1') promoteNextQueuedPlayer(leftRoom);
     } else if (rooms.has('PUBLIC-1')) {
       broadcastQueuePositions(rooms.get('PUBLIC-1'));
