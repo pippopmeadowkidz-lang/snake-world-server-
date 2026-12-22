@@ -114,7 +114,8 @@ function createRoom(code, mode) {
     snakes: new Map(), // id -> Snake
     foods: [],
     nextFoodId: 1,
-    botRespawnAccum: 0
+    botRespawnAccum: 0,
+    tickCount: 0
   };
 
   // Populate initial food proportional to arena area
@@ -488,7 +489,9 @@ function tickRoom(room) {
     return;
   }
 
-  const snapshot = JSON.stringify({
+  room.tickCount = (room.tickCount || 0) + 1;
+  const includeFoods = (room.tickCount % 4 === 1);
+  const payload = {
     type: 'state',
     roomCode: room.code,
     mode: room.mode,
@@ -507,10 +510,13 @@ function tickRoom(room) {
       kills: s.kills,
       boosting: s.boosting,
       spawnShield: Number(s.spawnShield.toFixed(1)),
-      segments: s.segments.filter((_, idx) => idx % 2 === 0 || idx === s.segments.length - 1).map(p => [Math.round(p.x), Math.round(p.y)])
-    })),
-    foods: room.foods.map(f => [f.id, f.x, f.y, f.r, f.color, f.mega ? 1 : 0])
-  });
+      segments: s.segments.filter((_, idx) => idx % 3 === 0 || idx === s.segments.length - 1).map(p => [Math.round(p.x), Math.round(p.y)])
+    }))
+  };
+  if (includeFoods) {
+    payload.foods = room.foods.map(f => [f.id, f.x, f.y, f.r, f.color, f.mega ? 1 : 0]);
+  }
+  const snapshot = JSON.stringify(payload);
 
   for (const s of room.snakes.values()) {
     if (!s.isBot && s.ws && s.ws.readyState === 1) {
@@ -663,8 +669,31 @@ wss.on('connection', (ws, req) => {
         roomCode: currentRoom.code,
         mode: currentRoom.mode,
         arenaRadius: currentRoom.arenaRadius,
-        playerId: userId
+        playerId: userId,
+        foods: currentRoom.foods.map(f => [f.id, f.x, f.y, f.r, f.color, f.mega ? 1 : 0])
       }));
+      return;
+    }
+
+    if (msg.type === 'chat' && currentRoom && playerSnake) {
+      const now = Date.now();
+      if (now - (playerSnake.lastChatAt || 0) < 900) return;
+      const body = String(msg.body || '').replace(/[<>]/g, '').trim().slice(0, 160);
+      if (!body) return;
+      playerSnake.lastChatAt = now;
+      const chatPacket = JSON.stringify({
+        type: 'chat',
+        id: 'ws_' + now + '_' + Math.random().toString(36).slice(2, 6),
+        senderId: userId,
+        senderName: playerSnake.name,
+        body,
+        ts: now
+      });
+      for (const s of currentRoom.snakes.values()) {
+        if (!s.isBot && s.ws && s.ws.readyState === 1) {
+          s.ws.send(chatPacket);
+        }
+      }
       return;
     }
 
