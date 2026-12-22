@@ -526,7 +526,7 @@ function tickRoom(room) {
       if (i === j) continue;
       const b = list[j];
       if (!b.alive || b.spawnShield > 0) continue;
-      const hitDist = (aR + snakeRadius(b.mass)) * 0.78;
+      const hitDist = (aR + snakeRadius(b.mass)) * 0.84;
       const hitDist2 = hitDist * hitDist;
       for (let k = 0; k < b.segments.length; k++) {
         const seg = b.segments[k];
@@ -835,6 +835,22 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    if (msg.type === 'client_hit' && currentRoom && playerSnake && playerSnake.alive && playerSnake.spawnShield <= 0) {
+      const kind = msg.kind === 'border' ? 'border' : 'snake';
+      if (kind === 'border') {
+        const distWall = currentRoom.arenaRadius - Math.hypot(playerSnake.x, playerSnake.y);
+        if (distWall < 280) {
+          eliminateSnake(currentRoom, playerSnake, null, 'Hit the neon arena border');
+        }
+      } else if (msg.killerId) {
+        const killer = currentRoom.snakes.get(String(msg.killerId));
+        if (killer && killer !== playerSnake && killer.alive && killer.spawnShield <= 0) {
+          eliminateSnake(currentRoom, playerSnake, killer, `Eliminated by ${killer.name}`);
+        }
+      }
+      return;
+    }
+
     if (msg.type === 'input' && playerSnake && playerSnake.alive) {
       const ang = Number(msg.angle);
       if (Number.isFinite(ang)) playerSnake.targetAngle = ang;
@@ -858,12 +874,15 @@ wss.on('connection', (ws, req) => {
     if (currentRoom && playerSnake) {
       const leftRoom = currentRoom;
       const leftId = playerSnake.id;
-      leftRoom.snakes.delete(leftId);
-      const purgePkt = JSON.stringify({ type: 'chat_purge', userId: leftId });
-      for (const other of leftRoom.snakes.values()) {
-        if (!other.isBot && other.ws && other.ws.readyState === 1) other.ws.send(purgePkt);
+      // Only remove if this exact snake instance is still the active one (prevents old socket deleting a Replay snake!)
+      if (leftRoom.snakes.get(leftId) === playerSnake) {
+        leftRoom.snakes.delete(leftId);
+        const purgePkt = JSON.stringify({ type: 'chat_purge', userId: leftId });
+        for (const other of leftRoom.snakes.values()) {
+          if (!other.isBot && other.ws && other.ws.readyState === 1) other.ws.send(purgePkt);
+        }
+        if (leftRoom.code === 'PUBLIC-1') promoteNextQueuedPlayer(leftRoom);
       }
-      if (leftRoom.code === 'PUBLIC-1') promoteNextQueuedPlayer(leftRoom);
     } else if (rooms.has('PUBLIC-1')) {
       broadcastQueuePositions(rooms.get('PUBLIC-1'));
     }
