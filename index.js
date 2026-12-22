@@ -336,7 +336,7 @@ function eliminateSnake(room, snake, killer, reason) {
   }
 
   if (snake.ws && snake.ws.readyState === 1) {
-    const ranked = Array.from(room.snakes.values()).filter(s => s.alive || s.id === snake.id).sort((a, b) => b.score - a.score);
+    const ranked = Array.from(room.snakes.values()).filter(s => s.alive || s.id === snake.id).sort((a, b) => b.mass - a.mass);
     const rank = Math.max(1, ranked.findIndex(s => s.id === snake.id) + 1);
     snake.ws.send(JSON.stringify({
       type: 'eliminated',
@@ -455,17 +455,9 @@ function tickRoom(room) {
     s.angle += Math.abs(diff) <= maxTurn ? diff : Math.sign(diff) * maxTurn;
 
     let speed = BASE_SPEED;
-    if (s.wantBoost && s.mass > BOOST_MIN_MASS) {
+    if (s.wantBoost) {
       s.boosting = true;
       speed = BOOST_SPEED;
-      const loss = BOOST_COST_PER_SEC * DT;
-      s.mass = Math.max(BOOST_MIN_MASS, s.mass - loss);
-      s.boostDropAccum += loss;
-      if (s.boostDropAccum >= 1.6) {
-        s.boostDropAccum = 0;
-        const tail = s.segments[s.segments.length - 1];
-        if (tail) spawnFood(room, tail.x, tail.y, false, false);
-      }
     } else {
       s.boosting = false;
     }
@@ -787,6 +779,8 @@ wss.on('connection', (ws, req) => {
         mode: currentRoom.mode,
         arenaRadius: currentRoom.arenaRadius,
         playerId: userId,
+        x: Math.round(playerSnake.x),
+        y: Math.round(playerSnake.y),
         maxPlayers: currentRoom.code === 'PUBLIC-1' ? MAX_LIVE_PLAYERS : 24,
         foods: getNearbyFoods(currentRoom, playerSnake.x, playerSnake.y)
       }));
