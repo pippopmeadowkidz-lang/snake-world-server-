@@ -219,7 +219,7 @@ function promoteNextQueuedPlayer(room) {
 function findSafeSpawn(room) {
   const maxR = room.arenaRadius * 0.52;
   let bestX = 0, bestY = 0, bestDist = -1;
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 24; attempt++) {
     const a = Math.random() * Math.PI * 2;
     const r = Math.sqrt(Math.random()) * maxR;
     const x = Math.cos(a) * r;
@@ -491,7 +491,8 @@ function tickRoom(room) {
     }
 
     const headR = snakeRadius(s.mass);
-    if (Math.hypot(s.x, s.y) + headR >= room.arenaRadius + 6) {
+    const wallGrace = s.isBot ? 6 : 28;
+    if (Math.hypot(s.x, s.y) + headR >= room.arenaRadius + wallGrace) {
       if (s.spawnShield > 0) {
         const angIn = Math.atan2(-s.y, -s.x);
         s.x = -Math.cos(angIn) * (room.arenaRadius - headR - 4);
@@ -527,7 +528,8 @@ function tickRoom(room) {
       if (i === j) continue;
       const b = list[j];
       if (!b.alive || b.spawnShield > 0) continue;
-      const hitDist = (aR + snakeRadius(b.mass)) * 0.72;
+      const mult = a.isBot ? 0.74 : 0.48;
+      const hitDist = (aR + snakeRadius(b.mass)) * mult;
       const hitDist2 = hitDist * hitDist;
       for (let k = 0; k < b.segments.length; k++) {
         const seg = b.segments[k];
@@ -604,7 +606,7 @@ function tickRoom(room) {
     liteById.set(s.id, { ...base, far: true, segments: [] });
     fullById.set(s.id, {
       ...base,
-      segments: s.segments.filter((_, idx) => idx % 3 === 0 || idx === s.segments.length - 1).map(p => [Math.round(p.x), Math.round(p.y)])
+      segments: s.segments.filter((_, idx) => idx % 2 === 0 || idx === s.segments.length - 1).map(p => [Math.round(p.x), Math.round(p.y)])
     });
   }
 
