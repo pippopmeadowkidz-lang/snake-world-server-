@@ -451,7 +451,8 @@ function tickRoom(room) {
     if (s.isBot) updateBot(room, s);
 
     const diff = angleDiff(s.angle, s.targetAngle);
-    const maxTurn = TURN_RATE * DT;
+    const turnMult = s.isBot ? 1.0 : 1.45;
+    const maxTurn = TURN_RATE * turnMult * DT;
     s.angle += Math.abs(diff) <= maxTurn ? diff : Math.sign(diff) * maxTurn;
 
     let speed = BASE_SPEED;
@@ -490,7 +491,7 @@ function tickRoom(room) {
     }
 
     const headR = snakeRadius(s.mass);
-    if (Math.hypot(s.x, s.y) + headR >= room.arenaRadius) {
+    if (Math.hypot(s.x, s.y) + headR >= room.arenaRadius + 6) {
       if (s.spawnShield > 0) {
         const angIn = Math.atan2(-s.y, -s.x);
         s.x = -Math.cos(angIn) * (room.arenaRadius - headR - 4);
@@ -526,7 +527,7 @@ function tickRoom(room) {
       if (i === j) continue;
       const b = list[j];
       if (!b.alive || b.spawnShield > 0) continue;
-      const hitDist = (aR + snakeRadius(b.mass)) * 0.84;
+      const hitDist = (aR + snakeRadius(b.mass)) * 0.72;
       const hitDist2 = hitDist * hitDist;
       for (let k = 0; k < b.segments.length; k++) {
         const seg = b.segments[k];
@@ -839,7 +840,7 @@ wss.on('connection', (ws, req) => {
       const kind = msg.kind === 'border' ? 'border' : 'snake';
       if (kind === 'border') {
         const distWall = currentRoom.arenaRadius - Math.hypot(playerSnake.x, playerSnake.y);
-        if (distWall < 280) {
+        if (distWall < 95) {
           eliminateSnake(currentRoom, playerSnake, null, 'Hit the neon arena border');
         }
       } else if (msg.killerId) {
