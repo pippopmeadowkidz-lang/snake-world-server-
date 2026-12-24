@@ -2,6 +2,7 @@
 
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 const { URL } = require('url');
 const jwt = require('jsonwebtoken');
 const { WebSocketServer } = require('ws');
@@ -22,6 +23,9 @@ const SPAWN_SHIELD_SEC = 5.0;
 const TURN_RATE = 6.2;
 const SEGMENT_SPACING = 8.5;
 const MAX_LIVE_PLAYERS = Number(process.env.MAX_LIVE_PLAYERS || 24);
+const MAX_LIVE_QUEUE = Number(process.env.MAX_LIVE_QUEUE || 50);
+const MAX_GUESTS_PER_IP = 3;
+const MAX_GUEST_JOINS_PER_MIN = 12;
 const FOOD_VIEW_RADIUS = 1150;
 const SNAKE_VIEW_RADIUS = 1500;
 const BOT_TIERS = [
@@ -46,6 +50,8 @@ const BOT_PALETTES = [
 const rooms = new Map();          // roomCode -> Room
 const activeSessions = new Map(); // userId -> WebSocket (enforces 1 session per account)
 const liveQueue = [];             // FIFO queue of { ws, userId, username, colors, onJoined }
+const guestIpActive = new Map();  // ip -> count of active guest sockets
+const guestIpRate = new Map();    // ip -> { count, resetAt }
 
 function snakeRadius(mass) {
   return Math.min(24, 10.5 + Math.sqrt(mass) * 0.85);
@@ -65,6 +71,48 @@ function angleDiff(a, b) {
 function sanitizeUsername(name) {
   const clean = String(name || 'Player').trim().replace(/[<>]/g, '').slice(0, 16);
   return clean.length >= 2 ? clean : 'Player';
+}
+
+function makeUniqueRoomName(room, rawName, uid) {
+  const base = sanitizeUsername(rawName);
+  const taken = new Set();
+  for (const s of room.snakes.values()) {
+    if (!s.isBot && s.id !== uid && s.name) taken.add(s.name.toLowerCase());
+  }
+  if (!taken.has(base.toLowerCase())) return base;
+  const hashTag = crypto.createHash('sha256').update(String(uid)).digest('hex').slice(0, 4).toUpperCase();
+  const tagged = `${base.slice(0, 11)}#${hashTag}`;
+  if (!taken.has(tagged.toLowerCase())) return tagged;
+  return `${base.slice(0, 11)}#${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return (req.socket && req.socket.remoteAddress) ? String(req.socket.remoteAddress) : 'unknown';
+}
+
+function verifyGuestSession(guestParam, ip) {
+  const clean = String(guestParam || '').trim();
+  if (!/^[a-f0-9-]{16,40}$/i.test(clean)) {
+    throw new Error('Invalid guest token format');
+  }
+  const now = Date.now();
+  let rate = guestIpRate.get(ip);
+  if (!rate || now > rate.resetAt) {
+    rate = { count: 0, resetAt: now + 60000 };
+    guestIpRate.set(ip, rate);
+  }
+  rate.count += 1;
+  if (rate.count > MAX_GUEST_JOINS_PER_MIN) {
+    throw new Error('Guest rate limit exceeded');
+  }
+  const activeForIp = guestIpActive.get(ip) || 0;
+  if (activeForIp >= MAX_GUESTS_PER_IP) {
+    throw new Error('Too many concurrent guest connections from this IP');
+  }
+  const hash = crypto.createHash('sha256').update(clean).digest('hex').slice(0, 16);
+  return { userId: `guest_${hash}`, isGuest: true };
 }
 
 function verifyViaSupabaseApi(token) {
@@ -751,6 +799,8 @@ wss.on('connection', (ws, req) => {
   const queuedMessages = [];
   let authReady = false;
   let userId = null;
+  let isGuestConn = false;
+  const clientIp = getClientIp(req);
   let currentRoom = null;
   let playerSnake = null;
 
@@ -768,7 +818,7 @@ wss.on('connection', (ws, req) => {
         id: userId,
         userId,
         ws,
-        name: sanitizeUsername(joinMsg.username),
+        name: makeUniqueRoomName(currentRoom, joinMsg.username, userId),
         isBot: false,
         level: joinMsg.level,
         tier: joinMsg.tier,
@@ -799,8 +849,12 @@ wss.on('connection', (ws, req) => {
       const roomCode = mode === 'friends' ? (msg.roomCode || `FRIENDS-${userId.slice(0, 6).toUpperCase()}`) : 'PUBLIC-1';
       const targetRoom = getOrCreateRoom(roomCode, mode);
 
-      // Capacity limit for PUBLIC-1: queue excess players while they play Warmup Bots
+      // Capacity limit for PUBLIC-1: queue excess players while they play Warmup Bots (with hard queue cap)
       if (targetRoom.code === 'PUBLIC-1' && countAliveHumans(targetRoom) >= MAX_LIVE_PLAYERS) {
+        if (liveQueue.length >= MAX_LIVE_QUEUE) {
+          ws.send(JSON.stringify({ type: 'error', message: 'Live Arena and queue are currently full. Please retry shortly.' }));
+          return;
+        }
         liveQueue.push({
           ws,
           userId,
@@ -870,6 +924,11 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    if (isGuestConn) {
+      const cur = (guestIpActive.get(clientIp) || 1) - 1;
+      if (cur <= 0) guestIpActive.delete(clientIp);
+      else guestIpActive.set(clientIp, cur);
+    }
     if (userId) {
       removeFromQueue(userId);
       if (activeSessions.get(userId) === ws) activeSessions.delete(userId);
@@ -895,7 +954,17 @@ wss.on('connection', (ws, req) => {
     try {
       const u = new URL(req.url, `http://${req.headers.host}`);
       const token = u.searchParams.get('token') || '';
-      const auth = await verifySupabaseToken(token);
+      const guest = u.searchParams.get('guest') || '';
+      let auth;
+      if (token) {
+        auth = await verifySupabaseToken(token);
+      } else if (guest) {
+        auth = verifyGuestSession(guest, clientIp);
+        isGuestConn = true;
+        guestIpActive.set(clientIp, (guestIpActive.get(clientIp) || 0) + 1);
+      } else {
+        throw new Error('Missing access token or guest id');
+      }
       if (ws.readyState !== 1) return;
       userId = auth.userId;
       authReady = true;
